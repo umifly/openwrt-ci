@@ -3,23 +3,23 @@ name: X86-64
 on:
   workflow_dispatch:
   schedule:
-    - cron: 0 15 * * *
+    - cron: 0 17 * * 5
 
 env:
   REPO_URL: https://github.com/immortalwrt/immortalwrt.git
-  REPO_BRANCH: master
+  REPO_BRANCH: openwrt-25.12
   CONFIG_FILE: configs/x86-64.config
-  DIY_SCRIPT: diy-script.sh
+  DIY_SCRIPT: immortalwrt-x86.sh
   CLASH_KERNEL: amd64
   CACHE_TOOLCHAIN: true
   UPLOAD_BIN_DIR: false
   FIRMWARE_RELEASE: true
-  FIRMWARE_TAG: X86-64
+  FIRMWARE_TAG: X86-64-ImmortalWrt-PVE
   TZ: Asia/Shanghai
 
 jobs:
   Build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
     - name: Check Server Performance(检查服务器性能)
@@ -52,7 +52,7 @@ jobs:
     - name: Combine Disks(合并磁盘)
       uses: easimon/maximize-build-space@master
       with:
-        swap-size-mb: 1024
+        swap-size-mb: 4096
         temp-reserve-mb: 100
         root-reserve-mb: 1024
 
@@ -62,7 +62,7 @@ jobs:
     - name: Clone Source Code(克隆源代码)
       run: |
         df -hT $GITHUB_WORKSPACE
-        git clone $REPO_URL -b $REPO_BRANCH openwrt
+        git clone --depth 1 -b $REPO_BRANCH $REPO_URL openwrt
         cd openwrt
         echo "OPENWRT_PATH=$PWD" >> $GITHUB_ENV
         VERSION_INFO=$(git show -s --date=short --format="作者: %an<br/>时间: %cd<br/>内容: %s<br/>hash: %H")
@@ -87,35 +87,33 @@ jobs:
         ccache: false
         mixkey: ${{ env.SOURCE_REPO }}-${{ env.REPO_BRANCH }}-${{ env.DEVICE_TARGET }}-${{ env.DEVICE_SUBTARGET }}
         prefix: ${{ env.OPENWRT_PATH }}
-    
+
     - name: Install Feeds(安装feeds)
       run: |
         cd $OPENWRT_PATH
+        grep -q 'passwall_packages' feeds.conf.default || printf '\nsrc-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git;main\n' >> feeds.conf.default
         ./scripts/feeds update -a
-        git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall.git package/passwall
-        rm -rf feeds/luci/applications/luci-app-passwall
-        mv package/passwall/luci-app-passwall feeds/luci/applications
-        rm -rf package/passwall
-        git clone --depth 1 https://github.com/sirpdboy/luci-app-lucky.git package/lucky
-        git clone --depth 1 https://github.com/sbwml/openwrt_pkgs.git
-        git clone --depth 1 https://github.com/eamonxg/luci-theme-aurora.git package/luci-theme-aurora
-        git clone --depth 1 https://github.com/Zerogiven-OpenWRT-Packages/luci-app-podman.git
-        rm -rf feeds/luci/applications/luci-app-smartdns
-        git clone --depth 1 https://github.com/pymumu/luci-app-smartdns.git feeds/luci/applications/luci-app-smartdns
-        wget -O feeds/packages/net/smartdns/Makefile https://raw.githubusercontent.com/breeze303/openwrt-smartdns/refs/heads/master/Makefile
-        sed -i 's/609fec024396a3a26278ef9fe7bd49aeca478e3163fc53c699a5f402fa0320f0/f8bfb91ae0992dd62392ebb2b7d968d514f7cbc3cc6a5d975dafdd6b27bf0a0c/g' feeds/packages/net/smartdns/Makefile
-        mkdir -p package/netspeedtest && mv openwrt_pkgs/luci-app-netspeedtest openwrt_pkgs/speedtest-cli package/netspeedtest/ && rm -rf openwrt_pkgs
+        dos2unix $GITHUB_WORKSPACE/$DIY_SCRIPT
+        chmod +x $GITHUB_WORKSPACE/$DIY_SCRIPT
+        $GITHUB_WORKSPACE/$DIY_SCRIPT
         ./scripts/feeds install -a
+        ./scripts/feeds install -a -f -p passwall_packages
 
     - name: Load Custom Configuration(加载自定义配置)
       run: |
-        [ -e files ] && mv files $OPENWRT_PATH/files
-        [ -e $CONFIG_FILE ] && mv $CONFIG_FILE $OPENWRT_PATH/.config
+        if [ -d files ]; then
+          mkdir -p $OPENWRT_PATH/files
+          cp -af files/. $OPENWRT_PATH/files/
+        fi
+        cp -f $CONFIG_FILE $OPENWRT_PATH/.config
 
     - name: Download DL Package(下载DL软件包)
       run: |
         cd $OPENWRT_PATH
         make defconfig
+        echo "=== 关键配置校验 ==="
+        grep -E 'CONFIG_(TARGET_x86_64|TARGET_ROOTFS_EXT4FS|TARGET_KERNEL_PARTSIZE|TARGET_ROOTFS_PARTSIZE|QCOW2_IMAGES|GRUB_EFI_IMAGES|USE_APK)=' .config || true
+        grep -E 'CONFIG_PACKAGE_(qemu-ga|luci-theme-argon|luci-app-argon-config|luci-app-passwall|luci-app-mosdns|mosdns|v2ray-geoip|v2ray-geosite|luci-app-openlist|luci-app-quickstart|luci-app-diskman|luci-app-netspeedtest|luci-app-vnstat2|luci-app-onliner|luci-app-frpc|luci-app-sqm|luci-app-ttyd|luci-app-upnp|luci-app-wol|naiveproxy|shadowsocks-rust-sslocal|sing-box|xray-core|hysteria)=' .config || true
         make download -j8
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
@@ -125,10 +123,13 @@ jobs:
       run: |
         cd $OPENWRT_PATH
         echo -e "$(nproc) thread compile"
-        make -j$(nproc) || make -j1 || make -j1 V=s
+        make tools/install -j$(nproc)
+        make toolchain/install -j$(nproc)
+        make -j$(nproc) || make -j1 V=s
         echo "status=success" >> $GITHUB_OUTPUT
         echo "DATE=$(date +"%Y-%m-%d %H:%M:%S")" >> $GITHUB_ENV
         echo "FILE_DATE=$(date +"%Y.%m.%d")" >> $GITHUB_ENV
+        echo "TAG_DATE=$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
 
     - name: Check Space Usage(检查空间使用情况)
       if: (!cancelled())
@@ -146,9 +147,10 @@ jobs:
       run: |
         cd $OPENWRT_PATH/bin/targets/*/*
         cat sha256sums
-        echo "VERSION_KERNEL=$(find -type f -name "*.manifest" -exec grep -oP '^kernel - \K.*?(?=~|-\d+-)' {} \;)" >> $GITHUB_ENV
+        echo "VERSION_KERNEL=$(find . -maxdepth 1 -type f -name '*.manifest' -exec grep -oP '^kernel[ -]+\K[0-9]+\.[0-9]+\.[0-9]+' {} \; | head -n 1)" >> $GITHUB_ENV
         cp $OPENWRT_PATH/.config build.config
-        mv -f $OPENWRT_PATH/bin/packages/*/*/*.apk packages
+        mkdir -p packages
+        [ -d "$OPENWRT_PATH/bin/packages" ] && find "$OPENWRT_PATH/bin/packages" -type f \( -name "*.apk" -o -name "*.ipk" \) -exec mv -f {} packages/ \;
         tar -zcf Packages.tar.gz packages
         rm -rf packages feeds.buildinfo version.buildinfo
         echo "FIRMWARE_PATH=$PWD" >> $GITHUB_ENV
@@ -164,19 +166,24 @@ jobs:
       if: steps.compile.outputs.status == 'success' && env.FIRMWARE_RELEASE == 'true'
       uses: ncipollo/release-action@v1
       with:
-        name: R${{ env.DATE }} for ${{ env.FIRMWARE_TAG }}
+        name: R${{ env.DATE }}-${{ env.FIRMWARE_TAG }}
         allowUpdates: true
-        tag: ${{ env.FIRMWARE_TAG }}
+        tag: R${{ env.TAG_DATE }}-${{ env.FIRMWARE_TAG }}
         token: ${{ secrets.GITHUB_TOKEN }}
         artifacts: ${{ env.FIRMWARE_PATH }}/*
         body: |
-          **This is OpenWrt Firmware for ${{ env.FIRMWARE_TAG }}**
-          ### 📒 固件信息(X86-64)
-          - 💻 这是 ${{ env.FIRMWARE_TAG }} 平台使用的 OpenWrt 固件
+          **This is ImmortalWrt Firmware for ${{ env.FIRMWARE_TAG }}**
+          ### 📒 固件信息(X86-64 / PVE)
+          - 💻 面向 Proxmox VE 的 x86-64 ImmortalWrt 固件（ext4 根分区 2048 MiB / `/boot` 256 MiB / 支持 SeaBIOS & OVMF UEFI & QCOW2）
           - ⚽ 固件源码: ${{ env.REPO_URL }}
-          - 💝 源码分支: ${{ env.REPO_BRANCH }}
+          - 💝 源码分支: ${{ env.REPO_BRANCH }}（默认 `apk` 包管理）
           - 🌐 默认地址: 192.168.1.1
           - 🔑 默认密码: password
+          - 🧩 集成插件: Argon 主题与配置、PassWall（含 xray/sing-box/hysteria/naiveproxy/ss-rust/tuic/shadow-tls/haproxy/geoview）、MosDNS v5（含 v2ray-geodata）、OpenList、QuickStart、DiskMan、Onliner、NetSpeedTest、vnStat2、FRPC、SQM、TTYD、UPnP、WOL、qemu-ga
+          ### 🛠️ PVE 导入提示
+          - 解压 `combined-efi.img.gz`（OVMF）或 `combined.img.gz`（SeaBIOS），执行 `qm importdisk <VMID> <镜像文件> <存储池>` 导入磁盘（推荐使用 VirtIO SCSI 控制器与 VirtIO 网卡）
+          - 在 VM **选项 → QEMU Guest Agent** 中开启后冷启动，即可启用 `qemu-ga`（`qm agent <VMID> ping` 与 IP 显示）
+          - `passwall` 与 `mosdns` 均已集成，首次配置请注意避免 DNS 端口冲突
           ### 🧊 固件版本
           - 固件内核版本：${{ env.VERSION_KERNEL }}
           - 固件编译前最后一次➦[主源码](${{ env.REPO_URL }})更新记录
